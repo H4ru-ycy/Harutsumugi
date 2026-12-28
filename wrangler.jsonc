@@ -3,6 +3,7 @@
   "main": "worker.js",
   "compatibility_date": "2026-08-19",
   "assets": { "directory": "./", "binding": "ASSETS", "run_worker_first": true },
+  "d1_databases": [{ "binding": "DB", "database_name": "harutsumugi-db", "database_id": "d8258693-a16c-47ca-8cc3-4783209e665b" }],
   "durable_objects": { "bindings": [{ "name": "SITE", "class_name": "SiteStore" }] },
   "migrations": [{ "tag": "v1", "new_sqlite_classes": ["SiteStore"] }]
 }

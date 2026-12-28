@@ -1,4 +1,6 @@
 // はるつむぎ 公式サイト：ページの表示と、編集内容の保存を受け持つ Worker
+// 文章データ（イベント・頒布物・お知らせなど）は D1「harutsumugi-db」の versions に、1回の更新＝1行で保存する。
+// 一番新しい行が公開中の内容。画像とログイン試行の記録は Durable Object に置く
 // 編集用パスワードは Cloudflare の「変数とシークレット」に ADMIN_PASSWORD として登録する（ここには書かない）
 import { DurableObject } from "cloudflare:workers";
 
@@ -10,7 +12,43 @@ const MAX_DATA = 1_500_000;     // 文章データの上限（バイト）
 const TRY_LIMIT = 8, TRY_WINDOW = 15 * 60_000;
 const HIDDEN = new Set(["/worker.js", "/wrangler.jsonc"]);
 
-/* ---------- 保存場所 ---------- */
+/* ---------- 保存場所（文章：D1） ---------- */
+const store = {
+  async insert(db, base, json, label) {
+    // base が最新の版と違うときは保存しない（別の端末の更新を消さないため）
+    const row = await db.prepare(`INSERT INTO versions(ts,label,json) SELECT ?,?,?
+      WHERE (SELECT COALESCE(MAX(id),0) FROM versions)=? RETURNING id AS version, json`).bind(Date.now(), label, json, base).first();
+    return row && read(row);
+  },
+  async current(db) {
+    const row = await db.prepare("SELECT id AS version, json FROM versions ORDER BY id DESC LIMIT 1").first();
+    return row && read(row);
+  },
+  async history(db) {
+    return (await db.prepare("SELECT id AS version, ts, label FROM versions ORDER BY id DESC LIMIT ?").bind(KEEP).all()).results;
+  },
+  async restore(db, base, id) {
+    const row = await db.prepare("SELECT json FROM versions WHERE id=?").bind(id).first();
+    return row && this.insert(db, base, row.json, "以前の内容に戻しました");
+  },
+  async tidy(db, site) {
+    await db.prepare("DELETE FROM versions WHERE id NOT IN (SELECT id FROM versions ORDER BY id DESC LIMIT ?)").bind(KEEP).run();
+    const { results } = await db.prepare("SELECT json FROM versions").all();
+    await site.sweepImages([...new Set(results.flatMap(v => [...v.json.matchAll(/\/img\/([0-9a-f]{32})/g)].map(m => m[1])))]);
+  },
+};
+const read = row => ({ version: row.version, data: clean(JSON.parse(row.json)) });
+
+// 公開中の内容。D1 が空なら、最初の1回だけ index.html の内容（または前の保存場所の内容）を移す
+async function current(request, env, site) {
+  const cur = await store.current(env.DB);
+  if (cur) return cur;
+  const html = await (await env.ASSETS.fetch(new URL("/", request.url))).text();
+  const first = JSON.stringify(clean(await site.firstData(html)));
+  return await store.insert(env.DB, 0, first, "はじめの内容") ?? store.current(env.DB);
+}
+
+/* ---------- 保存場所（画像・ログイン試行：Durable Object） ---------- */
 export class SiteStore extends DurableObject {
   constructor(ctx, env) {
     super(ctx, env);
@@ -19,30 +57,26 @@ export class SiteStore extends DurableObject {
       CREATE TABLE IF NOT EXISTS images(id TEXT PRIMARY KEY, type TEXT, body BLOB, ts INTEGER);
       CREATE TABLE IF NOT EXISTS tries(ip TEXT, ts INTEGER);`);
   }
-  current() {
-    return this.sql.exec("SELECT id AS version, json FROM versions ORDER BY id DESC LIMIT 1").toArray()[0] ?? null;
+  async firstData(html) {
+    const old = this.sql.exec("SELECT json FROM versions ORDER BY id DESC LIMIT 1").toArray()[0];
+    if (old) return JSON.parse(old.json);
+    const d = JSON.parse(html.match(/id="site-data"[^>]*>([\s\S]*?)<\/script>/)[1]);
+    const move = async v => {
+      if (!v?.startsWith("data:")) return v;
+      const b = Uint8Array.from(atob(v.slice(v.indexOf(",") + 1)), c => c.charCodeAt(0));
+      const key = await imageKey(b);
+      this.putImage(key, imageType(b), b);
+      return "/img/" + key;
+    };
+    d.profile.avatar = await move(d.profile.avatar);
+    for (const w of [...d.works, ...(d.originals ?? [])]) w.cover = await move(w.cover);
+    return d;
   }
-  // base が最新の版と違うときは保存しない（別の端末の更新を消さないため）
-  publish(base, json, label) {
-    if ((this.current()?.version ?? 0) !== base) return null;
-    this.sql.exec("INSERT INTO versions(ts,label,json) VALUES(?,?,?)", Date.now(), label, json);
-    this.sql.exec("DELETE FROM versions WHERE id NOT IN (SELECT id FROM versions ORDER BY id DESC LIMIT ?)", KEEP);
-    this.sweepImages();
-    return this.current();
-  }
-  sweepImages() {
-    const used = new Set();
-    for (const { json } of this.sql.exec("SELECT json FROM versions"))
-      for (const m of json.matchAll(/\/img\/([0-9a-f]{32})/g)) used.add(m[1]);
+  // 使われなくなって1日以上たった画像を消す
+  sweepImages(used) {
+    used = new Set(used);
     const old = this.sql.exec("SELECT id FROM images WHERE ts < ?", Date.now() - 86_400_000).toArray();
     for (const { id } of old) if (!used.has(id)) this.sql.exec("DELETE FROM images WHERE id=?", id);
-  }
-  history() {
-    return this.sql.exec("SELECT id AS version, ts, label FROM versions ORDER BY id DESC").toArray();
-  }
-  restore(base, id) {
-    const row = this.sql.exec("SELECT json, ts FROM versions WHERE id=?", id).toArray()[0];
-    return row ? this.publish(base, row.json, "以前の内容に戻しました") : null;
   }
   putImage(id, type, body) {
     this.sql.exec("INSERT INTO images VALUES(?,?,?,?) ON CONFLICT(id) DO UPDATE SET ts=excluded.ts", id, type, body, Date.now());
@@ -100,6 +134,7 @@ function clean(d) {
   if (d.texts) out.texts = { lead: str(d.texts.lead), originalTitle: str(d.texts.originalTitle, 300), originalBody: str(d.texts.originalBody, 20000) };
   return out;
 }
+const imageKey = async b => hex(await crypto.subtle.digest("SHA-256", b)).slice(0, 32);
 function imageType(b) {
   if (b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff) return "image/jpeg";
   if (b[0] === 0x89 && b[1] === 0x50 && b[2] === 0x4e && b[3] === 0x47) return "image/png";
@@ -117,18 +152,18 @@ async function page(request, env, site) {
   if (admin) headers.set("X-Robots-Tag", "noindex");
   const out = new Response(res.body, { status: res.status, headers });
   let cur = null;
-  try { cur = await site.current(); } catch (e) { console.error("保存データを読めませんでした", e); }
-  if (!cur) return out;       // まだ一度も保存していない → index.html に入っている内容を表示
+  try { cur = await current(request, env, site); } catch (e) { console.error("保存データを読めませんでした", e); }
+  if (!cur) return out;       // 保存先が使えないとき → index.html に入っている内容を表示
   return new HTMLRewriter().on("#site-data", {
     element(el) {
       el.setAttribute("data-version", String(cur.version));
-      el.setInnerContent(cur.json.replace(/</g, "\\u003c"), { html: true });
+      el.setInnerContent(JSON.stringify(cur.data).replace(/</g, "\\u003c"), { html: true });
     },
   }).transform(out);
 }
 
 /* ---------- 編集用の窓口 ---------- */
-async function api(request, env, site, path) {
+async function api(request, env, ctx, site, path) {
   const method = request.method;
   if (method === "GET" && path === "/api/me")
     return json({ ok: await loggedIn(request, env), ready: !!env.ADMIN_PASSWORD });
@@ -149,25 +184,23 @@ async function api(request, env, site, path) {
   }
   if (!await loggedIn(request, env)) return json({ error: "login" }, 401);
 
-  if (method === "GET" && path === "/api/data") {
-    const cur = await site.current();
-    return json(cur ? { version: cur.version, data: JSON.parse(cur.json) } : { version: 0, data: null });
-  }
-  if (method === "GET" && path === "/api/history") return json(await site.history());
+  if (method === "GET" && path === "/api/data") return json(await current(request, env, site));
+  if (method === "GET" && path === "/api/history") return json(await store.history(env.DB));
 
   if (method === "PUT" && path === "/api/data") {
     const b = await request.json().catch(() => null);
     if (!b?.data || !Number.isInteger(b.version)) return json({ error: "bad" }, 400);
     const text = JSON.stringify(clean(b.data));
     if (enc.encode(text).length > MAX_DATA) return json({ error: "too_big" }, 413);
-    const cur = await site.publish(b.version, text, str(b.label, 200));
-    return cur ? json({ version: cur.version, data: JSON.parse(cur.json) }) : json({ error: "conflict" }, 409);
+    const cur = await store.insert(env.DB, b.version, text, str(b.label, 200));
+    if (cur) ctx.waitUntil(store.tidy(env.DB, site));
+    return cur ? json(cur) : json({ error: "conflict" }, 409);
   }
   if (method === "POST" && path === "/api/restore") {
     const b = await request.json().catch(() => null);
     if (!Number.isInteger(b?.version) || !Number.isInteger(b?.id)) return json({ error: "bad" }, 400);
-    const cur = await site.restore(b.version, b.id);
-    return cur ? json({ version: cur.version, data: JSON.parse(cur.json) }) : json({ error: "conflict" }, 409);
+    const cur = await store.restore(env.DB, b.version, b.id);
+    return cur ? json(cur) : json({ error: "conflict" }, 409);
   }
   if (method === "POST" && path === "/api/image") {
     if (Number(request.headers.get("Content-Length")) > MAX_IMAGE) return json({ error: "too_big" }, 413);
@@ -175,7 +208,7 @@ async function api(request, env, site, path) {
     if (buf.byteLength > MAX_IMAGE) return json({ error: "too_big" }, 413);
     const type = imageType(new Uint8Array(buf));
     if (!type) return json({ error: "bad" }, 400);
-    const key = hex(await crypto.subtle.digest("SHA-256", buf)).slice(0, 32);
+    const key = await imageKey(buf);
     await site.putImage(key, type, buf);
     return json({ url: "/img/" + key });
   }
@@ -185,10 +218,10 @@ async function api(request, env, site, path) {
 }
 
 export default {
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
     const { pathname } = new URL(request.url);
     const site = env.SITE.get(env.SITE.idFromName("harutsumugi"));
-    if (pathname.startsWith("/api/")) return api(request, env, site, pathname);
+    if (pathname.startsWith("/api/")) return api(request, env, ctx, site, pathname);
     const img = pathname.match(/^\/img\/([0-9a-f]{32})$/);
     if (img) {
       const row = await site.getImage(img[1]);
