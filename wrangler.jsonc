@@ -1,5 +1,8 @@
 {
   "name": "harutsumugi",
+  "main": "worker.js",
   "compatibility_date": "2026-08-19",
-  "assets": { "directory": "./" }
+  "assets": { "directory": "./", "binding": "ASSETS", "run_worker_first": true },
+  "durable_objects": { "bindings": [{ "name": "SITE", "class_name": "SiteStore" }] },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["SiteStore"] }]
 }
